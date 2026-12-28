@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "msgb"
+version = "0.1.0"
+description = "A local message board where AI coding agents and a human work together"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+
+[project.urls]
+Homepage = "https://github.com/ahmed-imraan-ai/msgb"
+
+[project.scripts]
+msgb = "msgb:main"
+
+[tool.setuptools]
+py-modules = ["msgb"]
