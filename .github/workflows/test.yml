@@ -21,3 +21,17 @@ jobs:
       - run: pip install .
       - run: msgb --help
       - run: python test_msgb.py
+      - name: Installer (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          ./install.sh
+          ~/.local/bin/msgb who
+          test -f ~/.claude/skills/msgb/SKILL.md
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call install.cmd
+          if errorlevel 1 exit /b 1
+          "%USERPROFILE%\.msgb\bin\msgb.exe" who
+          if not exist "%USERPROFILE%\.claude\skills\msgb\SKILL.md" exit /b 1

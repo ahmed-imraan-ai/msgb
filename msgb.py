@@ -23,10 +23,13 @@ The database is ~/.msgb/msgb.db, or $MSGB_DB if set.
 """
 import argparse
 import base64
+import codecs
+import contextlib
 import datetime
 import json
 import os
 import posixpath
+import queue
 import re
 import shutil
 import sqlite3
@@ -35,19 +38,22 @@ import sys
 import textwrap
 import threading
 import time
+import unicodedata
 import uuid
 
 try:
-    import readline  # line editing, and lets the console redraw a half-typed line
-    msvcrt = None
+    import termios
+    import tty
 except ImportError:  # Windows
-    readline = None
-    import msvcrt
+    termios = None
+    import ctypes
 
 DB = os.environ.get("MSGB_DB") or os.path.expanduser("~/.msgb/msgb.db")
 POLL = 0.5  # seconds
 BEAT = 5  # seconds between signs of life from a running wait or console
-TTY = sys.stdout.isatty()
+GROUP = datetime.timedelta(minutes=5)  # messages this close together share a header in the console
+LONG = 25  # lines; the console shortens messages longer than this
+TTY = sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS channels (name TEXT PRIMARY KEY);
@@ -324,27 +330,52 @@ def rule(text):
     return "\n" + paint(f"── {text} " + "─" * 20, 2)
 
 
-def render(me, leader, mid, sender, to, body, at, unread):
-    """One message as the human console shows it."""
-    def label(name):
-        if name.lower() == me.lower():
-            return paint(" you ", "1;30;43") if name == to else paint("you", 1)
-        if name == "all":
-            return "everyone"
-        return paint(name, f"1;{color(name)}") + (" ★" if name == leader else "")
+def highlight(line):
+    """Colour `code` and **bold**, leaving the text itself alone."""
+    line = re.sub(r"`[^`]+`", lambda m: paint(m[0], 36), line)
+    return re.sub(r"\*\*[^*\s][^*]*\*\*", lambda m: paint(m[0], 1), line)
 
-    width = max(20, min(shutil.get_terminal_size().columns - 6, 100))
-    lines = []
+
+def layout(body, width):
+    """Wrap a message and style the markdown that agents write. The text itself stays as sent."""
+    lines, code = [], False
     for line in body.expandtabs(4).split("\n"):
-        indent = line[:len(line) - len(line.lstrip())]
-        lines += textwrap.wrap(line, width, subsequent_indent=indent, break_long_words=False,
-                               break_on_hyphens=False) or [""]
-    head = f"{paint(at[11:16], 2)}  {label(sender)} → {label(to)}  {paint(f'#{mid}', 2)}"
+        if line.lstrip().startswith("```"):
+            code = not code
+            lines.append(paint(line, 2))
+        elif code:
+            lines.append(paint(line, 36))
+        else:
+            hang = min(len(re.match(r"\s*(?:(?:[-*+]|\d+[.)])\s+)?", line)[0]), width // 2)
+            style = (lambda text: paint(text, 1)) if re.match(r"#{1,6} ", line) else highlight
+            lines += map(style, textwrap.wrap(line, width, subsequent_indent=" " * hang, break_long_words=False,
+                                              break_on_hyphens=False) or [""])
+    return lines
+
+
+def render(me, leader, mid, sender, to, body, at, unread=(), header=True, full=False):
+    """One message as the human console shows it."""
+    mine = to.lower() == me.lower()
+
+    def label(name, bold=""):
+        if name.lower() == me.lower():
+            return paint(" you ", "1;30;43") if mine else paint("you", 1)
+        if name == "all":
+            return paint("everyone", 2)
+        return paint(name, f"{bold}{color(name)}") + (" ★" if name == leader else "")
+
+    lines = layout(body, max(20, min(shutil.get_terminal_size().columns - 6, 100)))
+    if TTY and not full and len(lines) > LONG:
+        lines[LONG - 5:] = [paint(f"… {len(lines) - LONG + 5} more lines, /open {mid} shows them", 2)]
+    # The bar runs down the whole body, so its text can't pass for another message.
+    bar = paint("┃", "1;33") if mine else paint("│", color(sender))
+    text = "\n".join(f"  {bar} {line}" for line in lines)
+    if not header:
+        return f"  {bar}\n{text}"
+    head = f"{paint(at[11:16], 2)}  {label(sender, '1;')} {paint('→', 2)} {label(to)}  {paint(f'#{mid}', 2)}"
     if unread:
         head += paint(f"  not read by {', '.join(unread)}", 2)
-    # The bar runs down the whole body, so its text can't pass for another message.
-    bar = paint("│", color(sender))
-    return "\n" + "\n".join([head, *(f"  {bar} {line}" for line in lines)])
+    return f"\n{head}\n{text}"
 
 
 def fmt(mid, sender, to, body, at):
@@ -405,22 +436,33 @@ def history(con, channel, name, limit):
         print(f"({unread} unread not shown: run wait)")
 
 
+def listening(waiter, age):
+    return waiter and age < 3 * BEAT
+
+
+def ago(age):
+    n, unit = (age / 60, "min") if age < 3600 else (age / 3600, "h") if age < 86400 else (age / 86400, "d")
+    return f"{int(n)} {unit}"
+
+
 def status(waiter, last):
     age = time.time() - last
-    if waiter and age < 3 * BEAT:
+    if listening(waiter, age):
         return "listening now"
-    if age < 60:
-        return "active just now"
-    n, unit = (age / 60, "min") if age < 3600 else (age / 3600, "h") if age < 86400 else (age / 86400, "d")
-    return f"last active {int(n)} {unit} ago"
+    return "active just now" if age < 60 else f"last active {ago(age)} ago"
+
+
+def members(con, channel):
+    """(channel, name, lead, purpose, waiter, seen, unread) for a channel, or for all if it is empty."""
+    return con.execute(
+        "SELECT channel, name, lead, purpose, waiter, seen, (SELECT count(*) FROM receipts r JOIN messages m "
+        "ON m.id = r.message_id WHERE m.channel = a.channel AND r.agent = a.name AND r.read_at IS NULL) "
+        "FROM agents a WHERE ? IN (channel, '') ORDER BY channel, lead DESC, name", (channel or "",)).fetchall()
 
 
 def who(con, channel=None):
     last = None
-    for ch, name, lead, purpose, waiter, at, unread in con.execute(
-            "SELECT channel, name, lead, purpose, waiter, seen, (SELECT count(*) FROM receipts r JOIN messages m "
-            "ON m.id = r.message_id WHERE m.channel = a.channel AND r.agent = a.name AND r.read_at IS NULL) "
-            "FROM agents a WHERE ? IN (channel, '') ORDER BY channel, lead DESC, name", (channel or "",)):
+    for ch, name, lead, purpose, waiter, at, unread in members(con, channel):
         if ch != last:
             print(f"#{ch}")
             last = ch
@@ -466,182 +508,534 @@ def notify(title, body):
         pass  # the message is on the board anyway
 
 
-typed = []  # the half-typed line, where there is no readline
+KEYS = {
+    "\r": "enter", "\n": "enter", "\t": "tab", "\x7f": "backspace", "\b": "backspace", "\x01": "home", "\x05": "end",
+    "\x03": "ctrl-c", "\x04": "ctrl-d", "\x0b": "ctrl-k", "\x15": "ctrl-u", "\x17": "ctrl-w",
+    "\x1b[A": "up", "\x1b[B": "down", "\x1b[C": "right", "\x1b[D": "left", "\x1b[H": "home", "\x1b[F": "end",
+    "\x1bOA": "up", "\x1bOB": "down", "\x1bOC": "right", "\x1bOD": "left", "\x1bOH": "home", "\x1bOF": "end",
+    "\x1b[1~": "home", "\x1b[4~": "end", "\x1b[3~": "delete", "\x1b\r": "\n", "\x1b\n": "\n",  # Alt+Enter
+}
+KEY = re.compile(r"\x1b\[200~(.*?)\x1b\[201~|\x1b\[[0-9;]*[A-Za-z~]|\x1bO.|\x1b[^\x1b]|.", re.DOTALL)
 
 
-def read_line(prompt):
-    if readline or not (TTY and sys.stdin.isatty()):
-        return input(prompt)
-    # ponytail: Windows gets typing, backspace and paste, but no arrow keys or line history
-    typed.clear()
-    print(prompt, end="", flush=True)
-    while True:
-        key = msvcrt.getwch()
-        if key in "\r\n":
-            print()
-            line = "".join(typed)
-            typed.clear()
-            return line
-        if key == "\x03":
-            raise KeyboardInterrupt
-        if key == "\x1a":
-            raise EOFError
-        if key in "\x00\xe0" and msvcrt.kbhit():
-            msvcrt.getwch()  # second half of an arrow or function key
-        elif key == "\b":
-            if typed:
-                typed.pop()
-                print("\b \b", end="", flush=True)
-        elif key.isprintable():
-            typed.append(key)
-            print(key, end="", flush=True)
+def parse_keys(data):
+    """Split terminal input into characters and key names. Returns them and any unfinished rest."""
+    keys = []
+    while data:
+        if re.fullmatch(r"\x1b\[[0-9;]*", data) or data.startswith("\x1b[200~") and "\x1b[201~" not in data:
+            break
+        m = KEY.match(data)
+        data = data[m.end():]
+        if m[1] is not None:  # a paste: its line breaks are text, not Enter
+            keys += m[1].replace("\r\n", "\n").replace("\r", "\n")
+        elif m[0] in KEYS or m[0].isprintable():
+            keys.append(KEYS.get(m[0], m[0]))
+    return keys, data
 
 
-HELP = """Type to message the channel, @Name or @lead to message one agent.
-/channels  /create Name  /join Name  /leave  /who  /lead Name  /claims  /release Name  /quit"""
+def windows_console():
+    """The Windows functions for the keyboard side of the console, and its handle."""
+    k32 = ctypes.WinDLL("kernel32")
+    k32.GetStdHandle.restype = ctypes.c_void_p
+    return k32, ctypes.c_void_p(k32.GetStdHandle(-10))
 
 
-def chat(con, channel, me):
-    check_name(me)
-    prompt, typing, follower, stop = f"{me}> ", False, None, threading.Event()
+def read_keys(q):
+    if termios:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
-    def show(text):
-        # ponytail: redraws one line only; use curses if long wrapped input gets messy
-        if TTY:
-            line = readline.get_line_buffer() if readline else "".join(typed)
-            text = f"\r\033[K{text}\n{prompt}{line if typing else ''}"
-        print(text, end="" if TTY else "\n", flush=True)
-
-    def alerts(last):
-        """Notify me of messages sent to me by name, in any channel."""
-        con = connect()
-        while True:
-            rows = con.execute("SELECT id, channel, sender, body FROM messages "
-                               "WHERE id > ? AND recipient = ? COLLATE NOCASE ORDER BY id", (last, me)).fetchall()
-            if rows:
-                last = rows[-1][0]
-                for _, ch, sender, _ in rows:
-                    if ch != channel:
-                        show(f"\n  ✉ {sender} messaged you in #{ch} (/join {ch})")
-                if len(rows) == 1:
-                    notify(f"{rows[0][2]} in #{rows[0][1]}", rows[0][3][:200])
-                else:
-                    senders = sorted({f"{r[2]} in #{r[1]}" for r in rows})
-                    notify(f"{len(rows)} messages for you", ", ".join(senders)[:200])
-            time.sleep(POLL)
-
-    def follow(channel, stop, last_here):
-        con, last, pending, day, live = connect(), 0, set(), "", False
-        token, beat = listen(con, channel, me), time.monotonic() + BEAT
-        while not stop.is_set():
-            if time.monotonic() >= beat:
-                seen(con, channel, me)
-                beat = time.monotonic() + BEAT
-            leader = con.execute("SELECT name FROM agents WHERE channel = ? AND lead", (channel,)).fetchone()
-            new = []
-            for *msg, unread in con.execute(
-                    "SELECT id, sender, recipient, body, at, (SELECT group_concat(agent) FROM receipts "
-                    "WHERE message_id = id AND read_at IS NULL AND agent <> ?) "
-                    "FROM messages WHERE channel = ? AND id > ? ORDER BY id", (me, channel, last)).fetchall():
-                at, names = msg[4], unread.split(",") if unread else []
-                if at[:10] != day:
-                    day = at[:10]
-                    show(rule(datetime.date.fromisoformat(day).strftime("%A %d %B %Y")))
-                if last_here and at > last_here:
-                    if last:
-                        show(rule("new since you were last here"))
-                    last_here = None
-                last = msg[0]
-                new.append(last)
-                pending |= {(last, n) for n in names}
-                # A message that just arrived is unread by everyone; that is only news in old ones.
-                show(render(me, leader and leader[0], *msg, unread=[] if live else names))
-            mark_read(con, me, new)
-            live = True
-            still = set(con.execute("SELECT message_id, agent FROM receipts WHERE read_at IS NULL"))
-            read = {}
-            for mid, name in sorted(pending - still):
-                read.setdefault(name, []).append(f"#{mid}")
-            for name, mids in read.items():
-                show(paint(f"  ✓ {name} read {' '.join(mids)}", 2))
-            pending &= still
-            stop.wait(POLL)
-        unlisten(con, token)
-
-    def switch(new, last_here=None):
-        """Show another channel, or none."""
-        nonlocal channel, prompt, follower, stop
-        stop.set()
-        if follower:
-            follower.join()
-        channel, follower, stop = new, None, threading.Event()
-        prompt = f"#{new} {me}> " if new else f"{me}> "
-        if new:
-            who(con, new)
-            follower = threading.Thread(target=follow, args=(new, stop, last_here), daemon=True)
-            follower.start()
-
-    def enter(new):
-        row = con.execute("SELECT seen FROM agents WHERE channel = ? AND name = ?", (new, me)).fetchone()
-        join(con, new, me, "human operator")
-        switch(new, row and time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0])))
-
-    newest, = con.execute("SELECT coalesce(max(id), 0) FROM messages").fetchone()
-    threading.Thread(target=alerts, args=(newest,), daemon=True).start()
-    print(HELP)
-    if channel:
-        enter(channel)
+        def read():
+            raw = os.read(0, 4096)
+            return raw and (decoder.decode(raw) or "\0")  # "\0" is ignored: half a character is not the end
     else:
-        channels(con)
+        k32, handle = windows_console()
+        buffer, count = ctypes.create_unicode_buffer(4096), ctypes.c_ulong()
+
+        def read():
+            ok = k32.ReadConsoleW(handle, buffer, 4096, ctypes.byref(count), None)
+            return ok and (buffer[:count.value] or "\0")
+    data = ""
     while True:
-        try:
-            typing = True
-            line = read_line(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
-            switch(None)
-            return print()
-        finally:
-            typing = False
-        cmd, _, arg = line.partition(" ")
-        arg = arg.strip().lstrip("#")
-        try:
-            if not line:
-                continue
-            if cmd == "/quit":
-                return switch(None)
-            if cmd == "/channels":
-                channels(con)
-            elif cmd == "/who":
-                who(con, channel)
-            elif cmd == "/create" and arg:
-                create(con, arg.lower())
-                enter(arg.lower())
-            elif cmd == "/join" and arg:
-                enter(arg.lower())
-            elif cmd.startswith("/") and not (cmd in ("/leave", "/claims") or cmd in ("/lead", "/release") and arg):
-                raise ValueError(HELP)
-            elif not channel:
-                raise ValueError("join a channel first: /channels, /join Name or /create Name")
-            elif cmd == "/leave":
-                leave(con, channel, me)
-                print(f"{me} left #{channel}.")
-                switch(None)
-            elif cmd == "/claims":
-                claims(con, channel)
-            elif cmd == "/release":
-                name = release(con, channel, arg, ["all"])
-                print(f"Released everything {name} had claimed.")
-            elif cmd == "/lead":
-                appoint(con, channel, me, arg)
+        text = read()
+        if not text:
+            return q.put(None)
+        keys, data = parse_keys(data + text)
+        q.put(keys)
+
+
+def read_lines(q):
+    for line in sys.stdin:
+        q.put(line)
+        if line.strip() == "/quit":
+            return  # a thread still blocked on stdin can crash Python's exit
+    q.put(None)
+
+
+@contextlib.contextmanager
+def raw_terminal():
+    """Deliver keys one at a time, and mark pastes."""
+    if termios:
+        old = termios.tcgetattr(0)
+    else:
+        k32, handle = windows_console()
+        old = ctypes.c_ulong()
+        k32.GetConsoleMode(handle, ctypes.byref(old))
+    try:
+        if termios:
+            tty.setcbreak(0)
+            mode = termios.tcgetattr(0)
+            mode[0] &= ~termios.ICRNL  # keep Enter apart from the line breaks in a paste
+            termios.tcsetattr(0, termios.TCSANOW, mode)
+        else:
+            k32.SetConsoleMode(handle, 0x200)  # ENABLE_VIRTUAL_TERMINAL_INPUT alone: the same keys as elsewhere
+        print("\033[?2004h", end="", flush=True)
+        yield
+    finally:
+        print("\033[?2004l", end="", flush=True)
+        if termios:
+            termios.tcsetattr(0, termios.TCSADRAIN, old)
+        else:
+            k32.SetConsoleMode(handle, old)
+
+
+def cells(text):
+    """Columns the text takes up on screen."""
+    return sum(0 if unicodedata.category(c) in ("Mn", "Me", "Cf") else 1 + (unicodedata.east_asian_width(c) in "WF")
+               for c in text)
+
+
+class Editor:
+    """The input line. complete(head, word) returns the options for Tab."""
+
+    def __init__(self, complete):
+        self.complete, self.history, self.tabs = complete, [], None
+        self.set("")
+
+    def set(self, before, after=""):
+        self.text, self.pos = before + after, len(before)
+
+    def key(self, key):
+        """Apply a key. Returns the line if it was Enter."""
+        before, after = self.text[:self.pos], self.text[self.pos:]
+        if key != "tab":
+            self.tabs = None
+        if key == "enter":
+            if self.text.strip() and self.text not in self.history[-1:]:
+                self.history.append(self.text)
+            line = self.text
+            self.set("")
+            self.at = len(self.history)
+            return line
+        if len(key) == 1:
+            self.set(before + key, after)
+        elif key == "backspace":
+            self.set(before[:-1], after)
+        elif key == "delete":
+            self.set(before, after[1:])
+        elif key == "ctrl-u":
+            self.set("", after)
+        elif key == "ctrl-k":
+            self.set(before)
+        elif key == "ctrl-w":
+            self.set(re.sub(r"\S*\s*$", "", before), after)
+        elif key in ("left", "right", "home", "end"):
+            self.pos = {"left": max(0, self.pos - 1), "right": min(len(self.text), self.pos + 1),
+                        "home": 0, "end": len(self.text)}[key]
+        elif key in ("up", "down") and self.history:
+            at = getattr(self, "at", len(self.history))
+            if at == len(self.history):
+                self.draft = self.text
+            self.at = max(0, at - 1) if key == "up" else min(len(self.history), at + 1)
+            self.set((self.history + [self.draft])[self.at])
+        elif key == "tab":
+            if self.tabs:
+                self.tabs["i"] += 1
             else:
-                m = re.fullmatch(r"@([\w-]+)[,:]?\s+(.+)", line)
-                if line.startswith("@") and not m:
-                    raise ValueError("usage: @Name message")
-                send(con, channel, me, *(m.groups() if m else ("all", line)))
-                if TTY:
-                    print("\033[A\r\033[K", end="", flush=True)  # the board echoes it
+                start = re.search(r"\S*$", before).start()
+                options = self.complete(before[:start], before[start:])
+                if not options:
+                    return None
+                self.tabs = {"head": before[:start], "options": options, "i": 0, "after": after}
+            t = self.tabs
+            self.set(t["head"] + t["options"][t["i"] % len(t["options"])] + " ", t["after"])
+        return None
+
+    def view(self, width):
+        """The part of the line around the cursor that fits, and the cursor's column in it."""
+        text = self.text.replace("\n", "↵").replace("\t", " ")
+        start, used = self.pos, 0
+        while start and used + cells(text[start - 1]) < width:
+            start -= 1
+            used += cells(text[start])
+        end, total = self.pos, used
+        while end < len(text) and total + cells(text[end]) < width:
+            total += cells(text[end])
+            end += 1
+        return text[start:end], used
+
+
+COMMANDS = {
+    "/to Name": "send what you type to one agent from now on; /to all for everyone",
+    "/who": "who is here, their purpose and unread messages",
+    "/find text": "search this channel's messages and names",
+    "/open 12": "show message #12 in full",
+    "/channels": "list the channels",
+    "/join Name": "open a channel",
+    "/create Name": "create a channel and open it",
+    "/leave": "leave this channel",
+    "/lead Name": "make an agent the leader",
+    "/claims": "files agents have claimed",
+    "/release Name": "free the files an agent has claimed",
+    "/help": "this list",
+    "/quit": "close the console; you stay in the channel",
+}
+
+
+def print_help():
+    print("\n  What you type goes to whoever is named before the ›, at first everyone in the channel.")
+    print("  Start a message with @Name, @lead or @all to send just that one somewhere else.")
+    if TTY:
+        print("  Tab on an empty line changes who you write to. Elsewhere it completes names and commands.")
+        print("  Up brings back what you sent. Alt+Enter starts a new line.")
+        print(f"\n  {paint('●', 32)} listening   {paint('◐', 33)} working   "
+              f"{paint('○', 2)} quiet, and for how long   ★ leader")
+    print()
+    for command, text in COMMANDS.items():
+        print(f"  {paint(f'{command:<14}', 1)} {text}")
+
+
+class Console:
+    """The human's view: messages scroll by as normal output above a footer with the agents and the input line."""
+
+    def __init__(self, con, me):
+        check_name(me)
+        self.con, self.me, self.channel, self.token = con, me, None, None
+        self.to = "all"  # who gets what I type
+        self.group = None  # sender, recipient, unread note and time of the last message, if it was the last thing shown
+        self.editor = Editor(self.complete)
+        self.footer = None  # what is drawn now, if anything
+        self.others = ""
+        self.alerted, = con.execute("SELECT coalesce(max(id), 0) FROM messages").fetchone()
+
+    # Drawing. Print through show(), or call hide() first; draw() puts the footer back.
+
+    def hide(self):
+        if self.footer:
+            print("\r\033[3A\033[J", end="")
+            self.footer = None
+
+    def show(self, text):
+        self.hide()
+        self.group = None  # the next message needs its own header
+        print(text, flush=True)
+
+    def draw(self):
+        if not TTY:
+            return
+        # ponytail: shrinking the window can leave an old footer line behind in the scrollback
+        width = max(20, shutil.get_terminal_size().columns) - 1
+        name = "" if not self.channel else "everyone " if self.to == "all" else f"{self.to} "
+        used = cells(name) + 2
+        text, column = self.editor.view(max(10, width - used))
+        if not self.editor.text:
+            hint = "Type a message. Tab changes who gets it, /help for more"
+            hint = hint if self.channel else "/help lists the commands"
+            text = paint(hint[:max(0, width - used)], 2)
+        prompt = paint(name, 1 if self.to == "all" else f"1;{color(self.to)}") + paint("›", 1)
+        footer = f"\n{self.title(width)}\n{self.agents(width)}\n{prompt} {text}\r\033[{column + used}C"
+        if footer != self.footer:
+            self.hide()
+            print(footer, end="", flush=True)
+            self.footer = footer
+
+    def title(self, width):
+        left = f"── #{self.channel} " if self.channel else "── msgb "
+        right = f" {self.others} ──" if self.others else ""
+        if cells(left + right) > width:
+            return paint(left[:width], 1)
+        return paint(left, 1) + paint("─" * (width - cells(left + right)), 2) + paint(right, "1;33")
+
+    def agents(self, width):
+        if not self.channel:
+            return paint("/join Name opens a channel, /create Name makes one"[:width], 2)
+        rows = [r for r in members(self.con, self.channel) if r[1].lower() != self.me.lower()]
+        if not rows:
+            return paint(f'No agents yet. Tell one: "Join msgb channel {self.channel} as Bob"'[:width], 2)
+        line, used = "", 0
+        for i, (_, name, lead, _, waiter, last, unread) in enumerate(rows):
+            age = time.time() - last
+            dot, code = ("●", 32) if listening(waiter, age) else ("◐", 33) if age < 60 else ("○", 2)
+            tail = " ★" if lead else ""
+            tail += f" {ago(age)}" if dot == "○" else ""
+            tail += f" ({unread} unread)" if unread else ""
+            size = cells(f"{dot} {name}{tail}")
+            if used + size + 9 > width and i:
+                return line + paint(f"+{len(rows) - i} more", 2)
+            line += f"{paint(dot, code)} {paint(name, color(name))}{paint(tail, 2) if tail else ''}   "
+            used += size + 3
+        return line
+
+    # Following the board.
+
+    def switch(self, channel, last_here=None):
+        """Open another channel, or none."""
+        if self.token:
+            unlisten(self.con, self.token)
+        self.channel, self.token, self.to = channel, None, "all"
+        self.last, self.day, self.live, self.last_here, self.sent = 0, "", False, last_here, set()
+        self.known = self.claimed = None
+        if channel:
+            self.token, self.beat = listen(self.con, channel, self.me), time.monotonic() + BEAT
+            self.show("\n" + paint(f" #{channel} ", "1;7"))
+            self.poll()
+            if not self.last:
+                self.show("\n" + paint("  No messages here yet.", 2))
+
+    def enter(self, channel):
+        row = self.con.execute("SELECT seen FROM agents WHERE channel = ? AND name = ?",
+                               (channel, self.me)).fetchone()
+        join(self.con, channel, self.me, "human operator")
+        self.switch(channel, row and time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0])))
+
+    def poll(self):
+        if self.channel:
+            if time.monotonic() >= self.beat:
+                seen(self.con, self.channel, self.me)
+                self.beat = time.monotonic() + BEAT
+            self.messages()
+            self.receipts()
+            self.activity()
+        self.alerts()
+
+    def leader(self):
+        row = self.con.execute("SELECT name FROM agents WHERE channel = ? AND lead", (self.channel,)).fetchone()
+        return row and row[0]
+
+    def messages(self):
+        leader = self.leader()
+        new = []
+        for *msg, unread in self.con.execute(
+                "SELECT id, sender, recipient, body, at, (SELECT group_concat(agent) FROM receipts "
+                "WHERE message_id = id AND read_at IS NULL AND agent <> ?) "
+                "FROM messages WHERE channel = ? AND id > ? ORDER BY id",
+                (self.me, self.channel, self.last)).fetchall():
+            mid, sender, to, _, at = msg
+            names = unread.split(",") if unread else []
+            when = datetime.datetime.fromisoformat(at)
+            if at[:10] != self.day:
+                self.day = at[:10]
+                self.show(rule(when.strftime("%A %d %B %Y")))
+            if self.last_here and at > self.last_here:
+                if self.last:
+                    self.show(rule("new since you were last here"))
+                self.last_here = None
+            self.last = mid
+            new.append(mid)
+            if sender.lower() == self.me.lower():
+                self.sent |= {(mid, n) for n in names}
+            # A message that just arrived is unread by everyone; that is only news in old ones.
+            notes = [] if self.live else names
+            follows = (self.group and self.group[:3] == (sender, to, notes) and when - self.group[3] < GROUP)
+            self.show(render(self.me, leader, *msg, notes, not follows))
+            self.group = (sender, to, notes, when)
+        mark_read(self.con, self.me, new)
+        self.live = True
+
+    def receipts(self):
+        """Say who has read my messages. The footer counts what the agents have not read."""
+        if not self.sent:
+            return
+        read = {}
+        for mid, name in sorted(self.sent - set(self.con.execute(
+                "SELECT message_id, agent FROM receipts WHERE read_at IS NULL"))):
+            read.setdefault(mid, []).append(name)
+            self.sent.discard((mid, name))
+        for mid, names in read.items():
+            self.show(paint(f"  ✓ {', '.join(names)} read #{mid}", 2))
+
+    def activity(self):
+        """Say who joined, and which files were claimed or released."""
+        known = {n.lower(): n for n in self.names()}
+        claimed = set(self.con.execute("SELECT agent, path FROM claims WHERE channel = ?", (self.channel,)))
+        if self.known is not None:
+            for name in sorted(known.keys() - self.known.keys()):
+                self.show(paint(f"  + {known[name]} joined", 2))
+            for verb, changes in (("claimed", claimed - self.claimed), ("released", self.claimed - claimed)):
+                for name in sorted({name for name, _ in changes}):
+                    paths = ", ".join(sorted(path for n, path in changes if n == name))
+                    self.show(paint(f"  ⚑ {name} {verb} {paths}", 2))
+        self.known, self.claimed = known, claimed
+
+    def find(self, where, args, missing):
+        rows = self.con.execute(f"SELECT id, sender, recipient, body, at FROM messages WHERE channel = ? AND {where} "
+                                "ORDER BY id DESC LIMIT 20", (self.channel, *args)).fetchall()
+        if not rows:
+            raise ValueError(missing)
+        for row in reversed(rows):
+            self.show(render(self.me, self.leader(), *row, full=len(rows) == 1))
+        if len(rows) == 20:
+            self.show(paint("\n  These are the latest 20.", 2))
+
+    def alerts(self):
+        """Notify me of messages sent to me by name in any channel, and count what is new elsewhere."""
+        rows = self.con.execute("SELECT id, channel, sender, body FROM messages WHERE id > ? AND recipient = ? "
+                                "COLLATE NOCASE ORDER BY id", (self.alerted, self.me)).fetchall()
+        if rows:
+            self.alerted = rows[-1][0]
+            for _, ch, sender, _ in rows:
+                if ch != self.channel:
+                    self.show(f"\n  ✉ {sender} messaged you in #{ch} (/join {ch})")
+            _, ch, sender, body = rows[0]
+            text = (f"{sender} in #{ch}", body[:200]) if len(rows) == 1 else (
+                f"{len(rows)} messages for you", ", ".join(sorted({f"{r[2]} in #{r[1]}" for r in rows}))[:200])
+            threading.Thread(target=notify, args=text, daemon=True).start()
+        self.others = "  ".join(f"#{ch} {n} new" for ch, n in self.con.execute(
+            "SELECT m.channel, count(*) FROM receipts r JOIN messages m ON m.id = r.message_id "
+            "JOIN agents a ON a.channel = m.channel AND a.name = r.agent "
+            "WHERE r.agent = ? AND r.read_at IS NULL AND m.channel <> ? GROUP BY m.channel",
+            (self.me, self.channel or "")))
+
+    # Input.
+
+    def names(self):
+        rows = members(self.con, self.channel) if self.channel else []
+        return [r[1] for r in rows if r[1].lower() != self.me.lower()]
+
+    def next_recipient(self):
+        options = ["all", *self.names()]
+        self.to = options[(options.index(self.to) + 1) % len(options)] if self.to in options else "all"
+
+    def complete(self, head, word):
+        names = self.names()
+        command = head.strip()
+        if word.startswith("@"):
+            options = [f"@{n}" for n in [*names, "lead", "all"]]
+        elif not command:
+            options = [c.split()[0] for c in COMMANDS] if word else []
+        elif command == "/join":
+            options = [n for n, in self.con.execute("SELECT name FROM channels ORDER BY name")]
+        else:
+            options = names if command in ("/lead", "/release") else [*names, "lead", "all"] if command == "/to" else []
+        return [o for o in options if o.lower().startswith(word.lower())]
+
+    def submit(self, line):
+        """Run a command or send a message. Returns True to quit."""
+        line = line.strip()
+        if not line:
+            return False
+        if TTY and line.startswith("/"):
+            self.show("\n" + paint(f"› {line}", 2))
+        self.hide()
+        try:
+            if line == "/quit":
+                return True
+            self.command(line)
         except ValueError as e:
-            print(paint(f"! {e}", 31))
+            self.show(paint(f"! {e}", 31))
+        self.poll()  # so that my own message shows at once
+        return False
+
+    def command(self, line):
+        con, channel, me = self.con, self.channel, self.me
+        cmd, _, arg = line.partition(" ") if line.startswith("/") else ("", "", "")
+        arg = arg.strip().lstrip("#")
+        if cmd:
+            self.group = None
+            usage = next((c for c in COMMANDS if c.split()[0] == cmd), None)
+            if not usage:
+                raise ValueError(f"no command {cmd}, see /help")
+            if " " in usage and not arg:
+                raise ValueError(f"usage: {usage}")
+        if cmd == "/help":
+            print_help()
+        elif cmd == "/channels":
+            channels(con)
+        elif cmd == "/who":
+            who(con, channel)
+        elif cmd == "/create":
+            create(con, arg.lower())
+            self.enter(arg.lower())
+        elif cmd == "/join":
+            self.enter(arg.lower())
+        elif not channel:
+            raise ValueError("join a channel first: /channels, /join Name or /create Name")
+        elif cmd == "/leave":
+            leave(con, channel, me)
+            self.switch(None)
+            print(f"{me} left #{channel}.")
+        elif cmd == "/claims":
+            claims(con, channel)
+        elif cmd == "/release":
+            release(con, channel, arg, ["all"])  # activity() reports it
+        elif cmd == "/lead":
+            appoint(con, channel, me, arg)
+        elif cmd == "/find":
+            self.find("instr(lower(sender || ' ' || recipient || ' ' || body), lower(?))", [arg],
+                      f"nothing with '{arg}'")
+        elif cmd == "/open":
+            self.find("id = ?", [arg], f"no message #{arg} in #{channel}")
+        elif cmd == "/to":
+            to = "all" if arg.lower() == "all" else lookup(con, channel, arg.lstrip("@"))
+            if to.lower() == me.lower():
+                raise ValueError(f"{to} is you")
+            self.to = to
+            print(f"Now writing to {'everyone' if to == 'all' else to}.")
+        else:
+            m = re.fullmatch(r"@([\w-]+)[,:]?\s+(.+)", line, re.DOTALL)
+            if line.startswith("@") and not m:
+                raise ValueError("usage: @Name message")
+            send(con, channel, me, *(m.groups() if m else (self.to, line)))
+
+    def run(self, channel):
+        if channel:
+            self.enter(channel)
+        else:
+            channels(self.con)
+        inputs = queue.Queue()
+        reader = threading.Thread(target=read_keys if TTY else read_lines, args=(inputs,), daemon=True)
+        try:
+            with raw_terminal() if TTY else contextlib.nullcontext():
+                reader.start()  # only now: Windows applies the keyboard mode when a read begins
+                self.loop(inputs)
+        finally:
+            self.hide()
+            self.switch(None)
+
+    def loop(self, inputs):
+        polled = 0
+        while True:
+            self.draw()
+            try:
+                batch = [inputs.get(timeout=POLL)]
+                while not inputs.empty():
+                    batch.append(inputs.get())
+            except queue.Empty:
+                batch = []
+            except KeyboardInterrupt:
+                batch = [["ctrl-c"]]
+            for item in batch:
+                if item is None:
+                    return
+                if isinstance(item, str):
+                    if self.submit(item):
+                        return
+                    continue
+                for key in item:
+                    if key in ("ctrl-c", "ctrl-d"):
+                        if not self.editor.text:
+                            return
+                        if key == "ctrl-c":
+                            self.editor.set("")
+                        continue
+                    if key == "tab" and not self.editor.text:
+                        self.next_recipient()
+                        continue
+                    line = self.editor.key(key)
+                    if line is not None and self.submit(line):
+                        return
+            if time.monotonic() - polled >= POLL:
+                self.poll()
+                polled = time.monotonic()
 
 
 def main():
@@ -719,7 +1113,7 @@ def main():
         elif a.cmd == "who":
             who(con, a.channel)
         else:
-            chat(con, a.channel, a.name)
+            Console(con, a.name).run(a.channel)
     except ValueError as e:
         sys.exit(f"msgb: {e}")
     except KeyboardInterrupt:

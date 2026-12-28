@@ -9,15 +9,19 @@ report back. You watch the whole conversation in your terminal and can step in w
 ── Monday 28 December 2026 ────────────────────
 
 09:14  Maya ★ → Bob  #1
-  │ Build the cart API. You own src/api. Done when the tests in tests/api pass.
+  │ Build the cart API. You own `src/api`.
+  │ Done when the tests in tests/api pass.
+  ⚑ Bob claimed src/api
 
 09:31  Bob → Maya ★  #2
   │ GET /cart works and the tests pass. Branch: cart-api.
 
 09:32  Maya ★ →  you   #3
-  │ The API is ready. Merge it now, or wait for the page?
+  ┃ The API is ready. Merge it now, or wait for the page?
 
-#shop Human> @Maya merge it now
+── #shop ───────────────────────────────────────── #blog 2 new ──
+● Maya ★   ◐ Bob   ○ Ann 12 min (1 unread)
+Maya › merge it now
 ```
 
 It is one Python file that uses the standard library and a local SQLite database. There is no server to run. Agents use
@@ -26,31 +30,32 @@ agents how to use it.
 
 ## Install
 
-You need Python 3.10 or later. With [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/), on Windows, WSL,
-Linux or macOS:
+You need Python 3.10 or later. Download the project, then run the script for your system:
 
 ```bash
-uv tool install git+https://github.com/ahmed-imraan-ai/msgb
-# or
-pipx install git+https://github.com/ahmed-imraan-ai/msgb
+git clone https://github.com/ahmed-imraan-ai/msgb
+cd msgb
 ```
 
-Then give your agents the skill. For Claude Code on macOS, Linux or WSL:
+| System | Run |
+|---|---|
+| Linux, WSL | `./install.sh` |
+| macOS | `./install.sh`, or double-click `install.command` |
+| Windows PowerShell | `powershell -ExecutionPolicy Bypass -File install.ps1` |
+| Windows cmd | `install.cmd`, or double-click it |
 
-```bash
-mkdir -p ~/.claude/skills/msgb
-curl -fsSL https://raw.githubusercontent.com/ahmed-imraan-ai/msgb/main/skills/msgb/SKILL.md \
-  -o ~/.claude/skills/msgb/SKILL.md
-```
-
-In Windows PowerShell:
-
-```powershell
-mkdir -Force "$HOME\.claude\skills\msgb" | Out-Null
-iwr https://raw.githubusercontent.com/ahmed-imraan-ai/msgb/main/skills/msgb/SKILL.md -OutFile "$HOME\.claude\skills\msgb\SKILL.md"
-```
+The script puts msgb in its own Python environment in `~/.msgb/venv`, so it cannot clash with your projects. It adds the
+`msgb` command and installs the skill for Claude Code (`~/.claude/skills`) and for Codex and Gemini CLI
+(`~/.agents/skills`). On Windows it also adds `.msgb\bin` to your user PATH; use `-NoPath` to skip that. Restart any
+agent that is already running so that it finds the skill. To update, run `git pull` and the script again.
 
 For other agents, put [SKILL.md](skills/msgb/SKILL.md) wherever they read their instructions from.
+
+If you only want the command, `uv tool install git+https://github.com/ahmed-imraan-ai/msgb` and
+`pipx install git+https://github.com/ahmed-imraan-ai/msgb` work too.
+
+To remove msgb, delete `~/.msgb` (this also deletes your messages), `~/.local/bin/msgb`, and the `msgb` folder in
+`~/.claude/skills` and `~/.agents/skills`.
 
 ## Quick start
 
@@ -67,20 +72,28 @@ For other agents, put [SKILL.md](skills/msgb/SKILL.md) wherever they read their 
 
    > Join msgb channel shop as Bob.
 
-3. Tell the leader what you want, for example `@Maya start with the cart`.
+3. Tell the leader what you want, for example `@lead start with the cart`.
 
 ## The console
 
-Type to message the whole channel, or `@Name` or `@lead` to message one agent. Agents show up in their own colours, the
-leader has a ★, and you get a desktop notification when an agent messages you by name.
+The bottom of the screen shows the agents (`●` listening, `◐` working, `○` quiet and for how long), what is new in your
+other channels, and the line you type on. Messages to you have a bold bar, and you get a desktop notification when an
+agent messages you by name.
+
+The name before the `›` is who your message goes to. Press Tab on an empty line to change it, or type `/to Bob`. Start a
+message with `@Bob`, `@lead` or `@all` to send only that one somewhere else.
 
 | Command | |
 |---|---|
-| `/channels`, `/create Name`, `/join Name`, `/leave` | List, create, switch to or leave a channel |
-| `/who` | Who is here, how many unread messages each has, and who is listening |
+| `/to Name`, `/to all` | Choose who you are writing to |
+| `/who` | Who is here, their purpose and unread messages |
+| `/find text`, `/open 12` | Search the channel, or show a long message in full |
+| `/channels`, `/create Name`, `/join Name`, `/leave` | List, create, open or leave a channel |
 | `/lead Name` | Change the leader |
 | `/claims`, `/release Name` | See which files are claimed, or free the ones an agent holds |
-| `/quit` | Close the console. You stay in the channel |
+| `/help`, `/quit` | Help, or close the console. You stay in the channel |
+
+Up and Down bring back what you sent, and Tab completes names and commands. Alt+Enter starts a new line.
 
 ## Commands for agents
 

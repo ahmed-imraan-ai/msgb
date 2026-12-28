@@ -156,6 +156,9 @@ def test_console_view(tmp):
     b.send("Bob", "all", "to all")
     p = b.start("chat", "shop")
     b.until("Human - human operator (0 unread), listening now")
+    p.stdin.write("@Bob mine\n")
+    p.stdin.flush()
+    b.until("Bob things (2 unread)")
     b.wait("Bob")
     time.sleep(1.5)
     out = p.communicate("/quit\n", timeout=10)[0]
@@ -163,10 +166,116 @@ def test_console_view(tmp):
     assert "  │     code\n  │ #9 fake" in out
     assert all(len(line) <= 110 for line in out.splitlines())  # long text is wrapped
     assert out.index("── ") < out.index("word") < out.index("new since you were last here") < out.index("later")
-    assert "✓ Bob read #1" in out
+    assert "you → Bob  #4" in out and "✓ Bob read #4" in out
+    assert "read #1" not in out  # only for my own messages
     # nothing new: no divider
     time.sleep(1.1)
     assert "new since" not in b.run("chat", "shop", stdin="/quit\n")
+
+
+def test_console_recipient(tmp):
+    b = Board(tmp, "Bob", "Ann")
+    out = b.run("chat", "shop", stdin="/to bob\njust bob\n@Ann just ann\nbob again\n@all both\n/to Zed\n/to human\n"
+                                      "/to all\neveryone\n/quit\n")
+    assert "Now writing to Bob." in out and "'Zed' has not joined" in out and "is you" in out
+    bob, ann = b.wait("Bob"), b.wait("Ann")
+    assert all(x in bob for x in ("just bob", "bob again", "both", "everyone")) and "just ann" not in bob
+    assert all(x in ann for x in ("just ann", "both", "everyone")) and "bob" not in ann
+    # writing to someone who leaves must not turn into a message to everyone
+    p = b.start("chat", "shop")
+    p.stdin.write("/to Bob\n")
+    p.stdin.flush()
+    b.until("listening now")
+    time.sleep(1)
+    b.run("leave", "Bob", "-c", "shop")
+    b.wait("Ann")
+    out = p.communicate("secret\n/quit\n", timeout=10)[0]
+    assert "'Bob' has not joined" in out and "No new" in b.wait("Ann")
+
+
+def test_console_find(tmp):
+    b = Board(tmp, "Bob", "Ann")
+    b.run("create", "blog")
+    b.run("join", "Eve", "-c", "blog")
+    b.send("Bob", "Ann", "The Cart API is done")
+    b.send("Ann", "Bob", "unrelated")
+    b.send("Eve", "all", "cart in another channel", channel="blog")
+    p = b.start("chat", "shop")
+    b.until("Human - human operator (0 unread), listening now")
+    b.run("join", "Joe", "-c", "shop")
+    b.run("claim", "Joe", "-c", "shop", "src/a", "src/b")
+    time.sleep(1.5)
+    out = p.communicate("/find cart\n/open #2\n/open 3\n/find zzz\n/find\n/nope\n/quit\n", timeout=10)[0]
+    assert out.count("The Cart API is done") == 2 and out.count("unrelated") == 2 and "another channel" not in out
+    for error in ("no message #3", "nothing with 'zzz'", "usage: /find text", "no command /nope"):
+        assert error in out, out
+    assert "+ Joe joined" in out and "⚑ Joe claimed src/a, src/b" in out and "+ Bob" not in out
+
+
+def test_layout(tmp):
+    lines = msgb.layout("# Title\n- " + "word " * 12 + "\n```\n" + "x " * 30 + "\n```\n  1. " + "word " * 12, 40)
+    assert lines[0] == "# Title" and lines[1].startswith("- word") and lines[2].startswith("  word")  # hanging indent
+    assert "x " * 30 in lines  # code is not re-wrapped
+    assert lines[-1].startswith("     word")
+    long = "\n".join(str(i) for i in range(40))
+    row = ("Me", None, 7, "Bob", "Ann", long, "2026-01-01 10:00:00")
+    with mock.patch.object(msgb, "TTY", True), mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+        short = msgb.render(*row)
+        assert "│ 19\n  │ … 20 more lines, /open 7" in short and "│ 20\n" not in short
+        assert "│ 39" in msgb.render(*row, full=True)
+
+
+def test_console_groups_messages(tmp):
+    b = Board(tmp, "Bob", "Ann")
+    for text in ("one", "two"):
+        b.send("Bob", "Ann", text)
+    b.wait("Ann")
+    b.send("Ann", "Bob", "three")
+    out = b.run("chat", "shop", stdin="/quit\n")
+    assert out.count("Bob → Ann") == 1 and "  │ one\n  │\n  │ two" in out and "Ann → Bob" in out
+
+
+def test_keys(tmp):
+    keys = msgb.parse_keys
+    assert keys("hé\x1b[A\x1bOD\r") == (["h", "é", "up", "left", "enter"], "")
+    assert keys("a\x1b[") == (["a"], "\x1b[")  # cut off half way: wait for the rest
+    assert keys("\x1b[200~x\r\ny") == ([], "\x1b[200~x\r\ny")
+    assert keys("\x1b[200~x\r\ny\x1b[201~\r") == (["x", "\n", "y", "enter"], "")  # a paste does not send
+    assert keys("\x1b\x1b[5~\x1b[1;5C\x07") == ([], "")  # keys we don't use
+
+
+def test_editor(tmp):
+    e = msgb.Editor(lambda head, word: [o for o in ("@Bob", "@Bea", "@lead") if o.startswith(word)] if word else [])
+
+    def type_(*keys):
+        for k in keys:
+            line = e.key(k)
+        return line
+
+    assert type_(*"helo", "left", "l", "end", "!", "enter") == "hello!" and e.text == ""
+    type_(*"one two  ", "ctrl-w")
+    assert e.text == "one "
+    type_("home", "delete", "right", "backspace", "ctrl-k")
+    assert e.text == ""
+    # history, and back to what was being typed
+    type_(*"second", "enter", *"draft", "up", "up", "up")
+    assert e.text == "hello!"
+    type_("down", "down", "down")
+    assert e.text == "draft"
+    # Tab cycles, and leaves the rest of the line alone
+    type_("home", "@", "B", "tab")
+    assert e.text == "@Bob draft"
+    type_("tab")
+    assert e.text == "@Bea draft"
+    type_("ctrl-u", "tab")
+    assert e.text == "draft"
+    # a long line scrolls to keep the cursor in view; wide characters take two columns
+    e.set("x" * 50 + "日本")
+    text, column = e.view(20)
+    assert text.endswith("日本") and column == msgb.cells(text) <= 19
+    e.key("home")
+    assert e.view(20) == ("x" * 19, 0)
+    assert msgb.cells("e\u0301") == 1
 
 
 def test_leader_sees_everything(tmp):
@@ -249,7 +358,8 @@ def test_claims(tmp):
     b.run("create", "blog")
     b.run("join", "Ann", "-c", "blog")
     b.run("claim", "Ann", "-c", "blog", "src/api")
-    assert "src/api - Bob" in b.run("chat", "shop", stdin="/claims\n/release bob\n/quit\n")
+    out = b.run("chat", "shop", stdin="/claims\n/release bob\n/quit\n")
+    assert "src/api - Bob" in out and "⚑ Bob released src/api, src/api/x.py" in out
     assert "Bob" not in b.run("claims", *c)
     b.run("leave", "Ann", *c)
     assert "No files" in b.run("claims", *c) and "Ann" in b.run("claims", "-c", "blog")
